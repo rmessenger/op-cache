@@ -27,9 +27,13 @@ After choosing a duration, the second read should still print the `v1` value. Us
 
 Run `python3 Tests/integration.py` after building the demo to check Keychain persistence, expiry, clearing, policy changes, and the startup-command pattern.
 
-## Install
+## Build and install
 
-Requires macOS 13 or later, the Apple Command Line Tools, and the original 1Password CLI at `/opt/homebrew/bin/op` or `/usr/local/bin/op`. Run `./install` in a logged-in macOS session. It installs the app under `~/Applications`, starts it from a per-user LaunchAgent, and adds `~/bin/op`. Keep `~/bin` ahead of the original 1Password install in `PATH` for any shell or tool that should use the cache. `type -a op` shows the lookup order.
+Requires macOS 13 or later, Apple Command Line Tools with Swift 5.9 or later, and the original 1Password CLI at `/opt/homebrew/bin/op` or `/usr/local/bin/op`.
+
+Run `./build` to produce `.build/OP Cache.app`. Run `./install` in a logged-in macOS session to build the app, copy it to `~/Applications`, start it from a per-user LaunchAgent, and add `~/bin/op`.
+
+Keep `~/bin` ahead of the original 1Password install in `PATH` for any shell or tool that should use the cache. `type -a op` shows the lookup order.
 
 To remove it, use the menu to clear cached values you want deleted, then run the following:
 
