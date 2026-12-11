@@ -11,7 +11,12 @@ if arguments.first == "__opcache_export" {
 #if DEMO
 if arguments.count == 3, arguments[0] == "__opcache_demo" {
     let secret = Secret(account: "fixture-account", user: "fixture-user", reference: arguments[2])
-    exit(CacheClient().call(.demo(operation: arguments[1], secret: secret))?.entries["ok"] == nil ? 1 : 0)
+    guard let reply = CacheClient().call(.demo(operation: arguments[1], secret: secret)),
+          reply.entries["ok"] != nil else { exit(1) }
+    if let policies = reply.demoPolicies, let data = try? JSONEncoder().encode(policies) {
+        FileHandle.standardOutput.write(data)
+    }
+    exit(0)
 }
 #endif
 

@@ -1,6 +1,6 @@
 # OP Cache
 
-OP Cache is a macOS menu bar app and a drop-in launcher for the 1Password CLI. On the first successful fetch of an eligible reference, pick how long its value can be cached. One week is preselected. You can also choose Never cache or skip the decision this time. The menu shows each saved policy and lets you change it or clear its cached value. Clearing keeps the policy for the next fetch.
+OP Cache is a macOS menu bar app and a drop-in launcher for the 1Password CLI. On the first successful fetch of an eligible reference, pick how long its value can be cached. One week is preselected. You can also choose Never cache or skip the decision this time. The menu lists saved policies in order of most recent access and shows the last access time at the top and for each secret. **Clear cached value** keeps the policy, while **Forget Policy** removes the policy, cached value, and access history for that secret. The next successful fetch asks you to choose a policy again.
 
 ## Compatibility
 

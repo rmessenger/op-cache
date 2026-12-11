@@ -39,8 +39,10 @@ final class MenuAgent: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         store.purgeExpired()
         menu.removeAllItems()
-        let policies = store.policies.values.sorted {
-            $0.secret.reference.localizedStandardCompare($1.secret.reference) == .orderedAscending
+        let policies = store.policiesByRecency
+        if let latest = policies.first {
+            menu.addItem(NSMenuItem(title: accessSummary(latest.lastAccessedAt), action: nil, keyEquivalent: ""))
+            menu.addItem(.separator())
         }
         if policies.isEmpty {
             let empty = NSMenuItem(title: "No saved policies", action: nil, keyEquivalent: "")
@@ -48,9 +50,10 @@ final class MenuAgent: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         for policy in policies {
             let id = policy.secret.id
-            let root = NSMenuItem(title: policy.secret.reference, action: nil, keyEquivalent: "")
+            let root = NSMenuItem(title: policy.secret.displayPath, action: nil, keyEquivalent: "")
             root.toolTip = policy.secret.account
             let submenu = NSMenu()
+            submenu.addItem(NSMenuItem(title: accessSummary(policy.lastAccessedAt), action: nil, keyEquivalent: ""))
             let expiration = policy.expiration.flatMap { $0 > Date() ? $0 : nil }
             let status = expiration.map { "Expires \($0.formatted(date: .abbreviated, time: .shortened))" }
             submenu.addItem(NSMenuItem(title: status ?? "No cached value", action: nil, keyEquivalent: ""))
@@ -67,6 +70,10 @@ final class MenuAgent: NSObject, NSApplicationDelegate, NSMenuDelegate {
             clear.target = self
             clear.representedObject = PolicyAction(id)
             submenu.addItem(clear)
+            let forget = NSMenuItem(title: "Forget Policy", action: #selector(forgetPolicy(_:)), keyEquivalent: "")
+            forget.target = self
+            forget.representedObject = PolicyAction(id)
+            submenu.addItem(forget)
             root.submenu = submenu
             menu.addItem(root)
         }
@@ -88,12 +95,21 @@ final class MenuAgent: NSObject, NSApplicationDelegate, NSMenuDelegate {
         catch { showError("Couldn’t clear the cached value", details: "Check that your macOS Keychain is unlocked.") }
     }
 
+    @objc private func forgetPolicy(_ sender: NSMenuItem) {
+        guard let action = sender.representedObject as? PolicyAction else { return }
+        do { try store.forget(action.id) }
+        catch { showError("Couldn’t forget the policy", details: "Check that your macOS Keychain is unlocked.") }
+    }
+
+    private func accessSummary(_ date: Date?) -> String {
+        guard let date else { return "No recorded access" }
+        return "Last accessed \(date.formatted(date: .abbreviated, time: .standard))"
+    }
+
     private func handle(_ request: Request) -> Reply {
         switch request {
         case .lookup(let secrets):
-            var lookups: [String: Lookup] = [:]
-            for secret in secrets where Secret.supports(secret.reference) { lookups[secret.id] = store.lookup(secret) }
-            return Reply(entries: lookups)
+            return Reply(entries: store.lookup(secrets.filter { Secret.supports($0.reference) }))
         case .store(let values):
             let accepted = values.filter { Secret.supports($0.secret.reference) && store.eligible($0) }
             let newSecrets = accepted.filter { store.policies[$0.secret.id] == nil }.map(\.secret)
@@ -115,6 +131,13 @@ final class MenuAgent: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return Reply()
         #if DEMO
         case .demo(let operation, let secret):
+            guard !Configuration.testSuffix.isEmpty else { return Reply() }
+            if operation == "status" {
+                let policies = store.policiesByRecency.map {
+                    DemoPolicy(path: $0.secret.displayPath, duration: $0.duration, lastAccessedAt: $0.lastAccessedAt)
+                }
+                return Reply(entries: ["ok": Lookup(revision: nil, value: nil)], demoPolicies: policies)
+            }
             do {
                 try store.demo(operation, secret: secret)
                 return Reply(entries: ["ok": Lookup(revision: nil, value: nil)])
@@ -149,13 +172,13 @@ final class MenuAgent: NSObject, NSApplicationDelegate, NSMenuDelegate {
         scroll.documentView = rows
         let choices = secrets.enumerated().map { index, secret in
             let y = CGFloat(index) * rowHeight
-            let label = NSTextField(labelWithString: secret.reference)
+            let label = NSTextField(labelWithString: secret.displayPath)
             label.frame = NSRect(x: 2, y: y + 7, width: 361, height: 20)
             label.lineBreakMode = .byTruncatingMiddle
-            label.toolTip = secret.reference
+            label.toolTip = secret.displayPath
             rows.addSubview(label)
             let choice = NSPopUpButton(frame: NSRect(x: 365, y: y + 3, width: 127, height: 27))
-            choice.setAccessibilityLabel(secret.reference)
+            choice.setAccessibilityLabel(secret.displayPath)
             choice.addItems(withTitles: Duration.allCases.map(\.title))
             choice.selectItem(withTitle: Duration.week.title)
             rows.addSubview(choice)

@@ -57,11 +57,26 @@ final class PolicyStore {
     private let keychain = Keychain()
     private let defaults = UserDefaults(suiteName: Configuration.identifier + ".settings")!
     private(set) var policies: [String: Policy] = [:]
+    private var pendingPolicies: [String: (revision: UUID, expiresAt: Date)] = [:]
+
+    var policiesByRecency: [Policy] {
+        policies.sorted { left, right in
+            let leftAccess = left.value.lastAccessedAt ?? .distantPast
+            let rightAccess = right.value.lastAccessedAt ?? .distantPast
+            if leftAccess != rightAccess { return leftAccess > rightAccess }
+            let pathOrder = left.value.secret.displayPath.localizedStandardCompare(right.value.secret.displayPath)
+            return pathOrder == .orderedSame ? left.key < right.key : pathOrder == .orderedAscending
+        }.map(\.value)
+    }
 
     init() {
         if let data = defaults.data(forKey: "policies"),
            let saved = try? JSONDecoder().decode([String: Policy].self, from: data) {
-            policies = saved
+            policies = saved.mapValues { savedPolicy in
+                var policy = savedPolicy
+                policy.lastAccessedAt = policy.lastAccessedAt ?? policy.storedAt
+                return policy
+            }
         }
         purgeExpired()
     }
@@ -70,33 +85,53 @@ final class PolicyStore {
         defaults.set(try? JSONEncoder().encode(policies), forKey: "policies")
     }
 
-    func lookup(_ secret: Secret) -> Lookup {
-        let id = secret.id
-        let policy = policies[id]
-        let revision = policy?.revision
-        guard let policy, let expiration = policy.expiration, policy.duration != .never,
-              let storedAt = policy.storedAt, storedAt <= Date() else {
-            return Lookup(revision: revision, value: nil)
+    func lookup(_ secrets: [Secret]) -> [String: Lookup] {
+        let now = Date()
+        var results: [String: Lookup] = [:]
+        var accessed = false
+        for secret in secrets {
+            let id = secret.id
+            guard results[id] == nil else { continue }
+            guard let policy = policies[id] else {
+                // A fetch started before Forget Policy must not restore the removed policy.
+                let pending = pendingPolicies[id] ?? (revision: UUID(), expiresAt: now.addingTimeInterval(3600))
+                pendingPolicies[id] = pending
+                results[id] = Lookup(revision: pending.revision, value: nil)
+                continue
+            }
+            var value: Data?
+            if let storedAt = policy.storedAt, let expiration = policy.expiration, policy.duration != .never {
+                if storedAt <= now, expiration > now {
+                    value = keychain.read(id)
+                } else {
+                    expire(id)
+                }
+            }
+            if value != nil {
+                policies[id]?.lastAccessedAt = now
+                accessed = true
+            }
+            results[id] = Lookup(revision: policy.revision, value: value)
         }
-        guard expiration > Date() else {
-            expire(id)
-            return Lookup(revision: revision, value: nil)
-        }
-        return Lookup(revision: revision, value: keychain.read(id))
+        if accessed { save() }
+        return results
     }
 
     func remember(_ submission: Submission, duration: Duration) throws {
+        guard eligible(submission) else { return }
         let id = submission.secret.id
-        let current = policies[id]
-        guard current?.revision == submission.revision else { return }
-        var policy = current ?? Policy(secret: submission.secret, duration: duration)
+        let now = Date()
+        var policy = policies[id] ?? Policy(secret: submission.secret, duration: duration)
+        policy.lastAccessedAt = now
+        policies[id]?.lastAccessedAt = now
+        defer { save() }
         if duration != .never {
             try keychain.write(submission.value, id: id)
-            policy.storedAt = Date()
+            policy.storedAt = now
+            policy.revision = UUID()
         }
-        policy.revision = UUID()
         policies[id] = policy
-        save()
+        pendingPolicies.removeValue(forKey: id)
     }
 
     func change(_ id: String, to duration: Duration) throws {
@@ -121,10 +156,17 @@ final class PolicyStore {
         save()
     }
 
+    func forget(_ id: String) throws {
+        try keychain.remove(id)
+        policies.removeValue(forKey: id)
+        pendingPolicies.removeValue(forKey: id)
+        save()
+    }
+
     func eligible(_ submission: Submission) -> Bool {
         let id = submission.secret.id
-        let policy = policies[id]
-        return policy?.revision == submission.revision && policy?.duration != .never
+        guard let revision = submission.revision else { return false }
+        return revision == (policies[id]?.revision ?? pendingPolicies[id]?.revision)
     }
 
     private func expire(_ id: String) {
@@ -139,6 +181,7 @@ final class PolicyStore {
 
     func purgeExpired() {
         let now = Date()
+        pendingPolicies = pendingPolicies.filter { $0.value.expiresAt > now }
         let expired = policies.filter { _, policy in
             guard let expiration = policy.expiration, let storedAt = policy.storedAt else { return false }
             return expiration <= now || storedAt > now
@@ -151,14 +194,14 @@ final class PolicyStore {
         guard !Configuration.testSuffix.isEmpty else { throw SocketFailure.unavailable }
         switch action {
         case "clear": try clear(secret.id)
+        case "forget": try forget(secret.id)
         case "never": try change(secret.id, to: .never)
         case "expire":
             policies[secret.id]?.storedAt = Date(timeIntervalSinceNow: -3_000_000)
             purgeExpired()
         case "reset":
-            for id in Array(policies.keys) { try clear(id) }
-            policies = [:]
-            save()
+            for id in Array(policies.keys) { try forget(id) }
+            pendingPolicies.removeAll()
         default: throw SocketFailure.unavailable
         }
     }

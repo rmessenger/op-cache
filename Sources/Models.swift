@@ -26,6 +26,11 @@ struct Secret: Hashable, Codable {
                     options: .regularExpression) != nil
     }
 
+    var displayPath: String {
+        let path = reference.prefix(5).lowercased() == "op://" ? String(reference.dropFirst(5)) : reference
+        return path.replacingOccurrences(of: "/", with: " / ")
+    }
+
     var id: String {
         let components = [account, user, reference.lowercased()].joined(separator: "\n")
         return SHA256.hash(data: Data(components.utf8)).map { String(format: "%02x", $0) }.joined()
@@ -37,6 +42,7 @@ struct Policy: Codable {
     var duration: Duration
     var revision = UUID()
     var storedAt: Date?
+    var lastAccessedAt: Date?
 
     var expiration: Date? {
         storedAt?.addingTimeInterval(TimeInterval(duration.rawValue))
@@ -64,7 +70,18 @@ enum Request: Codable {
 
 struct Reply: Codable {
     var entries: [String: Lookup] = [:]
+    #if DEMO
+    var demoPolicies: [DemoPolicy]?
+    #endif
 }
+
+#if DEMO
+struct DemoPolicy: Codable {
+    let path: String
+    let duration: Duration
+    let lastAccessedAt: Date?
+}
+#endif
 
 enum Configuration {
     #if DEMO
