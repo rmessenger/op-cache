@@ -1,0 +1,53 @@
+#!/bin/bash
+set -euo pipefail
+
+if [[ "${1:-}" == account && "${2:-}" == list ]]; then
+  printf '%s\n' '[{"account_uuid":"fixture-account","user_uuid":"fixture-user","url":"demo.1password.com"}]'
+  exit
+fi
+if [[ "${1:-}" == --version ]]; then
+  printf 'Demo 1Password CLI\n'
+  exit
+fi
+if [[ "${1:-}" == read || "${1:-}" == run ]]; then
+  command=$1
+  shift
+else
+  printf 'Demo upstream received: %s\n' "$*"
+  exit
+fi
+
+value() {
+  local reference=$1
+  local field=${reference##*/}
+  case "$reference" in
+    op://Demo/Example/*)
+      printf 'synthetic-%s-%s' "$field" "${OPCACHE_DEMO_VERSION:-v1}" ;;
+    *) printf 'Demo: use op://Demo/Example/<field>\n' >&2; return 1 ;;
+  esac
+}
+
+newline=1
+while [[ "$#" -gt 0 ]]; do
+  case "$1" in
+    --account) shift 2 ;;
+    --no-newline|-n) newline=0; shift ;;
+    -f|--force|--no-masking) shift ;;
+    --)
+      shift
+      while IFS= read -r name; do
+        if [[ "${!name}" == op://* ]]; then
+          resolved=$(value "${!name}")
+          export "$name=$resolved"
+        fi
+      done < <(compgen -e)
+      exec "$@"
+      ;;
+    op://*)
+      value "$1"
+      if [[ "$newline" == 1 ]]; then printf '\n'; fi
+      exit
+      ;;
+    *) printf 'Demo upstream received: %s\n' "$*"; exit ;;
+  esac
+done

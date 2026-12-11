@@ -1,0 +1,53 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+
+name="OP Cache"
+identifier=local.opcache
+flags=(-O -warnings-as-errors)
+case "${1:-}" in
+  --demo)
+    name="OP Cache Demo"
+    identifier=local.opcache.demo
+    flags+=(-D DEMO)
+    ;;
+  "") ;;
+  *) printf 'Usage: %s [--demo]\n' "$0" >&2; exit 2 ;;
+esac
+
+mkdir -p .build
+staging=$(mktemp -d "$PWD/.build/staging.XXXXXX")
+trap 'rm -rf "$staging"' EXIT
+app="$staging/$name.app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+/usr/bin/swiftc "${flags[@]}" Sources/*.swift -o "$app/Contents/MacOS/OPCache"
+cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>$identifier</string>
+<key>CFBundleDisplayName</key><string>$name</string>
+<key>CFBundleName</key><string>$name</string>
+<key>CFBundleExecutable</key><string>OPCache</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>LSMinimumSystemVersion</key><string>13.0</string>
+<key>LSUIElement</key><true/>
+<key>NSHighResolutionCapable</key><true/>
+</dict></plist>
+PLIST
+if [[ "$identifier" == local.opcache.demo ]]; then
+  /usr/bin/install -m 755 Tests/demo-op "$app/Contents/Resources/demo-op"
+fi
+/usr/bin/codesign --force --sign "${OPCACHE_SIGN_IDENTITY:--}" "$app"
+destination="$PWD/.build/$name.app"
+if [[ -e "$destination" ]]; then
+  mv "$destination" "$staging/previous.app"
+fi
+mv "$app" "$destination"
+if [[ "$identifier" == local.opcache.demo ]]; then
+  mkdir -p .build/demo
+  ln -sfn "../$name.app/Contents/MacOS/OPCache" .build/demo/op
+fi
+printf '%s\n' "$destination"

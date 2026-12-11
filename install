@@ -1,0 +1,37 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+
+app="$HOME/Applications/OP Cache.app"
+binary="$app/Contents/MacOS/OPCache"
+shim="$HOME/bin/op"
+agent="$HOME/Library/LaunchAgents/local.opcache.plist"
+domain="gui/$(id -u)"
+
+for destination in "$app" "$shim" "$agent"; do
+  if [[ -e "$destination" || -L "$destination" ]]; then
+    printf 'Existing path: %s\n' "$destination" >&2
+    exit 1
+  fi
+done
+if [[ ! -x /opt/homebrew/bin/op && ! -x /usr/local/bin/op ]]; then
+  printf 'Install the 1Password CLI first.\n' >&2
+  exit 1
+fi
+/bin/launchctl print "$domain" >/dev/null
+build=$(./build)
+mkdir -p "$HOME/Applications" "$HOME/bin" "$HOME/Library/LaunchAgents"
+/usr/bin/ditto "$build" "$app"
+
+staging=$(mktemp -d)
+trap 'rm -rf "$staging"' EXIT
+plist="$staging/local.opcache.plist"
+/usr/bin/plutil -create xml1 "$plist"
+/usr/bin/plutil -insert Label -string local.opcache "$plist"
+/usr/bin/plutil -insert ProgramArguments -json '[]' "$plist"
+/usr/bin/plutil -insert ProgramArguments.0 -string "$binary" "$plist"
+/usr/bin/plutil -insert RunAtLoad -bool YES "$plist"
+/usr/bin/install -m 644 "$plist" "$agent"
+/bin/launchctl bootstrap "$domain" "$agent"
+ln -s "$binary" "$shim"
+printf 'Installed %s\n' "$shim"

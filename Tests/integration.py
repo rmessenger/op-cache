@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+import os
+import subprocess
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+APP = ROOT / ".build/OP Cache Demo.app/Contents/MacOS/OPCache"
+OP = ROOT / ".build/demo/op"
+ACCOUNT = "demo.1password.com"
+FIRST = "op://Demo/Example/first"
+SECOND = "op://Demo/Example/second"
+THIRD = "op://Demo/Example/third"
+
+
+def main():
+    namespace = uuid.uuid4().hex[:8]
+    environment = {
+        **{name: value for name, value in os.environ.items() if not name.startswith("OP_")},
+        "OPCACHE_DEMO_AUTOMATIC": "1",
+        "OPCACHE_DEMO_NAMESPACE": namespace,
+    }
+
+    def op(*arguments, version="v1", expected_status=0, **variables):
+        result = subprocess.run(
+            [OP, *arguments],
+            env={**environment, "OPCACHE_DEMO_VERSION": version, **variables},
+            capture_output=True,
+            timeout=15,
+        )
+        assert result.returncode == expected_status, (arguments, result)
+        return result.stdout
+
+    def policy(action, reference=FIRST):
+        return subprocess.run(
+            [APP, "__opcache_demo", action, reference], env=environment, timeout=10
+        ).returncode
+
+    def start():
+        agent = subprocess.Popen([APP], env=environment)
+        for _ in range(40):
+            if policy("clear", "op://Demo/Example/startup") == 0:
+                return agent
+            time.sleep(0.25)
+        agent.terminate()
+        agent.wait(timeout=10)
+        raise RuntimeError("the demo agent did not listen")
+
+    def stop(agent):
+        agent.terminate()
+        agent.wait(timeout=10)
+
+    assert op("--version") == b"Demo 1Password CLI\n"
+    assert op("read", FIRST) == b"synthetic-first-v1\n"
+    agent = start()
+    try:
+        assert op("read", FIRST, "-n") == b"synthetic-first-v1"
+        assert op("read", FIRST, "--account", ACCOUNT, version="v2") == b"synthetic-first-v1\n"
+        assert op("read", FIRST, version="v2", OP_CACHE="false") == b"synthetic-first-v2\n"
+        stop(agent)
+        agent = start()
+        assert op("read", FIRST, version="v3") == b"synthetic-first-v1\n"
+        assert policy("clear") == 0
+        assert op("read", FIRST, version="v4") == b"synthetic-first-v4\n"
+        assert policy("expire") == 0
+        assert op("read", FIRST, version="v5") == b"synthetic-first-v5\n"
+        assert policy("never") == 0
+        assert op("read", FIRST, version="v6") == b"synthetic-first-v6\n"
+        assert op("read", FIRST, version="v7") == b"synthetic-first-v7\n"
+
+        with tempfile.TemporaryDirectory() as directory:
+            base, override = (Path(directory) / name for name in ("base.env", "local.env"))
+            base.write_text(f'ONE={FIRST}\nTWO={SECOND}\nOVERRIDE=base\nWORD="two words"\n')
+            override.write_text(f"TWO={THIRD}\nOVERRIDE=local\n")
+            arguments = (
+                "run", "--no-masking", "--env-file", str(base), "--env-file=" + str(override),
+                "--", "/bin/sh", "-c", 'printf "%s\n" "$ONE" "$TWO" "$OVERRIDE" "$WORD" "$INHERITED"; exit 12'
+            )
+            assert op(*arguments, INHERITED=SECOND, version="v8", expected_status=12) == (
+                b"synthetic-first-v8\nsynthetic-third-v8\nlocal\ntwo words\nsynthetic-second-v8\n"
+            )
+            assert op(*arguments, INHERITED=SECOND, version="v9", expected_status=12) == (
+                b"synthetic-first-v9\nsynthetic-third-v8\nlocal\ntwo words\nsynthetic-second-v8\n"
+            )
+    finally:
+        if agent.poll() is None:
+            assert policy("reset") == 0
+            stop(agent)
+    print("Demo Keychain and CLI integration passed.")
+
+
+if __name__ == "__main__":
+    main()
