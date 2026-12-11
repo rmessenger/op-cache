@@ -3,8 +3,10 @@ import base64
 import hashlib
 import json
 import os
+import select
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -18,6 +20,8 @@ FIRST = "op://Demo/Example/first"
 SECOND = "op://Demo/Example/second"
 THIRD = "op://Demo/Example/third"
 FORGOTTEN = "op://Demo/Example/forget-me"
+MASKED = "op://Demo/Example/masked-example"
+CONCEALED = b"<concealed by 1Password>"
 
 
 def main():
@@ -28,15 +32,19 @@ def main():
         "OPCACHE_DEMO_NAMESPACE": namespace,
     }
 
-    def op(*arguments, version="v1", expected_status=0, **variables):
+    def invoke(*arguments, version="v1", expected_status=0, input_bytes=None, **variables):
         result = subprocess.run(
             [OP, *arguments],
             env={**environment, "OPCACHE_DEMO_VERSION": version, **variables},
+            input=input_bytes,
             capture_output=True,
             timeout=15,
         )
         assert result.returncode == expected_status, (arguments, result)
-        return result.stdout
+        return result
+
+    def op(*arguments, **options):
+        return invoke(*arguments, **options).stdout
 
     def policy(action, reference=FIRST):
         return subprocess.run(
@@ -132,6 +140,87 @@ def main():
         assert menu()[0]["path"] == "Demo / Example / third"
         assert op("read", FORGOTTEN, version="v11") == b"synthetic-forget-me-v11\n"
         assert menu()[0]["path"] == "Demo / Example / forget-me"
+
+        split_output = r"""
+import os
+import sys
+from time import sleep
+
+secret = os.fsencode(os.environ["MASKED"])
+assert secret == b"synthetic-masked-example-v12"
+assert sys.stdin.buffer.read() == b"stdin works"
+os.write(1, b"stdout: ")
+os.write(2, b"stderr: ")
+for index in range(len(secret)):
+    os.write(1, secret[index:index + 1])
+    os.write(2, secret[index:index + 1])
+    sleep(0.005)
+os.write(1, b"\x00\xff\n")
+sys.exit(23)
+"""
+        for masking_args, version in (((), "v12"), (("--no-masking=false",), "v13")):
+            result = invoke(
+                "run", *masking_args, "--", sys.executable, "-c", split_output,
+                MASKED=MASKED, version=version, expected_status=23, input_bytes=b"stdin works"
+            )
+            assert result.stdout == b"stdout: " + CONCEALED + b"\x00\xff\n"
+            assert result.stderr == b"stderr: " + CONCEALED
+
+        test_prefix = """
+import os
+from time import sleep
+
+short = os.fsencode(os.environ["SHORT"])
+long = os.fsencode(os.environ["LONG"])
+assert long.startswith(short)
+os.write(1, short)
+sleep(0.1)
+os.write(1, long[len(short):])
+os.write(1, b"/" + short + b"/" + short[:-1])
+"""
+        result = invoke(
+            "run", "--", sys.executable, "-c", test_prefix,
+            SHORT="op://Demo/Example/prefix", LONG="op://Demo/Example/prefix-v1-extra"
+        )
+        assert result.stdout == CONCEALED + b"/" + CONCEALED + b"/synthetic-prefix-v"
+
+        test_overlap = """
+import os
+from time import sleep
+
+first = os.fsencode(os.environ["FIRST"])
+second = os.fsencode(os.environ["SECOND"])
+overlap = b"synthetic-neighbor-v1"
+assert first.endswith(overlap) and second.startswith(overlap)
+os.write(1, first)
+sleep(0.1)
+os.write(1, second[len(overlap):])
+"""
+        result = invoke(
+            "run", "--", sys.executable, "-c", test_overlap,
+            FIRST="op://Demo/Example/overlap-synthetic-neighbor", SECOND="op://Demo/Example/neighbor-v1-extra"
+        )
+        assert result.stdout == CONCEALED
+
+        read_after_ready = 'import signal; print("ready", flush=True); signal.pause()'
+        with subprocess.Popen(
+            [OP, "run", "--", sys.executable, "-c", read_after_ready],
+            env={**environment, "MASKED": MASKED},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        ) as child:
+            try:
+                assert select.select([child.stdout], [], [], 5)[0]
+                assert child.stdout.readline() == b"ready\n"
+            finally:
+                child.terminate()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=5)
+                    raise
+            assert child.returncode == 143
+        invoke("run", "--", "/nonexistent/op-cache-test-command", MASKED=MASKED, expected_status=127)
     finally:
         if agent.poll() is None:
             assert policy("reset") == 0

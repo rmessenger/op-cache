@@ -19,7 +19,7 @@ private struct Account: Decodable {
 
 private enum Operation {
     case read(String, newline: Bool)
-    case run(files: [String], child: [String])
+    case run(files: [String], child: [String], masking: Bool)
 }
 
 private struct Invocation {
@@ -35,7 +35,7 @@ private struct Invocation {
         var selector = environment["OP_ACCOUNT"]
         var reference: String?
         var newline = true
-        var noMasking = false
+        var masking = true
         var files: [String] = []
         var child: [String] = []
         while let argument = arguments.popFirst() {
@@ -56,7 +56,10 @@ private struct Invocation {
                 guard command == "read" else { return nil }
             case "--no-masking", "--no-masking=true":
                 guard command == "run" else { return nil }
-                noMasking = true
+                masking = false
+            case "--no-masking=false":
+                guard command == "run" else { return nil }
+                masking = true
             case "--env-file":
                 guard command == "run", let next = arguments.popFirst(), !next.hasPrefix("-"), !next.isEmpty else { return nil }
                 files.append(next)
@@ -76,8 +79,8 @@ private struct Invocation {
         }
         if command == "read", let reference {
             operation = .read(reference, newline: newline)
-        } else if command == "run", noMasking, !child.isEmpty {
-            operation = .run(files: files, child: child)
+        } else if command == "run", !child.isEmpty {
+            operation = .run(files: files, child: child, masking: masking)
         } else {
             return nil
         }
@@ -188,7 +191,7 @@ enum CLI {
         switch invocation.operation {
         case .read(let reference, _):
             references = [reference]
-        case .run(let files, _):
+        case .run(let files, _, _):
             for path in files {
                 guard let file = Dotenv.read(path) else { passthrough() }
                 assignments.merge(file) { _, new in new }
@@ -263,10 +266,22 @@ enum CLI {
             FileHandle.standardOutput.write(value)
             if newline { FileHandle.standardOutput.write(Data([10])) }
             exit(0)
-        case .run(_, let child):
+        case .run(_, let child, let masking):
             for (name, value) in assignments where setenv(name, value, 1) != 0 {
                 fputs("op-cache: Could not set the child environment.\n", stderr)
                 exit(1)
+            }
+            if masking {
+                do {
+                    exit(try MaskedCommand.run(child, secrets: Array(values.values)))
+                } catch let error as POSIXError {
+                    let code = error.code.rawValue
+                    fputs("op-cache: \(child[0]): \(String(cString: strerror(code)))\n", stderr)
+                    exit(code == ENOENT ? 127 : 126)
+                } catch {
+                    fputs("op-cache: Could not run the command with masking.\n", stderr)
+                    exit(126)
+                }
             }
             exec(child[0], arguments: Array(child.dropFirst()), searchPath: true)
         }

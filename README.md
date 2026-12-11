@@ -7,8 +7,10 @@ OP Cache is a macOS menu bar app and a drop-in launcher for the 1Password CLI. O
 | Command | Behavior |
 | --- | --- |
 | `op read op://…` | Caches ordinary field references written to standard output. Supports `-n` and account selection. |
-| `op run --no-masking [--env-file …] -- command` | Caches whole-value references in the environment and simple dotenv assignments. The last dotenv file wins, then the inherited environment. The child runs with the resolved values. |
-| Other invocations | Forwarded to the installed CLI, including masked `op run`, `op inject`, 1Password Environments, alternate auth/config, file output, OTPs, query parameters, and complex dotenv syntax. |
+| `op run [--env-file …] -- command` | Caches whole-value references in the environment and simple dotenv assignments. The last dotenv file wins, then the inherited environment. The child runs with the resolved values. |
+| Other invocations | Forwarded to the installed CLI, including `op inject`, 1Password Environments, alternate auth/config, file output, OTPs, query parameters, and complex dotenv syntax. |
+
+By default, OP Cache masks exact secret values in stdout and stderr, including values split across writes to either stream. The child receives the original values. Use `--no-masking` to disable masking. Transformed values or values split across the two streams can still appear in output.
 
 Cache keys include the 1Password account and user IDs. Caching requires either one configured account or an explicit, identifiable account selector. The original CLI fetches cache misses under its regular authentication. Use `OP_CACHE=false` or the original CLI's absolute path for a fresh request. The original CLI also handles requests if the menu app is unavailable.
 
