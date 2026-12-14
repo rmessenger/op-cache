@@ -73,7 +73,7 @@ struct CacheClient {
             try checkOwner(fd)
             switch request {
             case .lookup: timeout(fd, seconds: 10)
-            case .store: timeout(fd, seconds: 180)
+            case .store: timeout(fd, seconds: 10)
             #if DEMO
             case .demo: timeout(fd, seconds: 10)
             #endif

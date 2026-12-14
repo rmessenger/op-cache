@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import base64
+from datetime import datetime, timedelta
 import hashlib
 import json
 import os
@@ -28,7 +29,6 @@ def main():
     namespace = uuid.uuid4().hex[:8]
     environment = {
         **{name: value for name, value in os.environ.items() if not name.startswith("OP_")},
-        "OPCACHE_DEMO_AUTOMATIC": "1",
         "OPCACHE_DEMO_NAMESPACE": namespace,
     }
 
@@ -51,9 +51,9 @@ def main():
             [APP, "__opcache_demo", action, reference], env=environment, timeout=10
         ).returncode
 
-    def menu():
+    def menu(action="status"):
         return json.loads(subprocess.check_output(
-            [APP, "__opcache_demo", "status", FIRST], env=environment, timeout=10
+            [APP, "__opcache_demo", action, FIRST], env=environment, timeout=10
         ))
 
     def request(payload):
@@ -80,10 +80,28 @@ def main():
         agent.terminate()
         agent.wait(timeout=10)
 
+    legacy_reference = "op://Demo/Legacy/previous"
+    legacy_id = hashlib.sha256(f"fixture-account\nfixture-user\n{legacy_reference.lower()}".encode()).hexdigest()
+    legacy = {
+        legacy_id: {
+            "secret": {"account": "fixture-account", "user": "fixture-user", "reference": legacy_reference},
+            "duration": 900,
+            "storedAt": 1
+        }
+    }
+    domain = f"local.opcache.demo-{namespace}.settings"
+    subprocess.run(
+        ["/usr/bin/defaults", "write", domain, "policies", "-data", json.dumps(legacy).encode().hex()],
+        check=True, timeout=10
+    )
+
     assert op("--version") == b"Demo 1Password CLI\n"
     assert op("read", FIRST) == b"synthetic-first-v1\n"
     agent = start()
     try:
+        assert menu() == [{
+            "path": "Demo / Legacy / previous", "duration": 604800, "lastAccessedAt": 1, "period": "Older"
+        }]
         assert op("read", FIRST, "-n") == b"synthetic-first-v1"
         assert op("read", FIRST, "--account", ACCOUNT, version="v2") == b"synthetic-first-v1\n"
         assert op("read", FIRST, version="v2", OP_CACHE="false") == b"synthetic-first-v2\n"
@@ -94,11 +112,13 @@ def main():
         assert op("read", FIRST, version="v4") == b"synthetic-first-v4\n"
         assert policy("expire") == 0
         assert op("read", FIRST, version="v5") == b"synthetic-first-v5\n"
-        assert policy("never") == 0
+        assert policy("duration:0") == 0
         assert op("read", FIRST, version="v6") == b"synthetic-first-v6\n"
         before = menu()[0]["lastAccessedAt"]
         assert op("read", FIRST, version="v7") == b"synthetic-first-v7\n"
         assert menu()[0]["lastAccessedAt"] > before
+        assert policy("duration:604800") == 0
+        assert op("read", SECOND, version="v8") == b"synthetic-second-v8\n"
 
         with tempfile.TemporaryDirectory() as directory:
             base, override = (Path(directory) / name for name in ("base.env", "local.env"))
@@ -111,9 +131,17 @@ def main():
             assert op(*arguments, INHERITED=SECOND, version="v8", expected_status=12) == (
                 b"synthetic-first-v8\nsynthetic-third-v8\nlocal\ntwo words\nsynthetic-second-v8\n"
             )
+            mixed = menu()[:3]
+            assert {item["path"] for item in mixed} == {
+                "Demo / Example / first", "Demo / Example / second", "Demo / Example / third"
+            }
+            assert len({item["batchID"] for item in mixed}) == 1
             assert op(*arguments, INHERITED=SECOND, version="v9", expected_status=12) == (
-                b"synthetic-first-v9\nsynthetic-third-v8\nlocal\ntwo words\nsynthetic-second-v8\n"
+                b"synthetic-first-v8\nsynthetic-third-v8\nlocal\ntwo words\nsynthetic-second-v8\n"
             )
+            cached = menu()[:3]
+            assert len({item["batchID"] for item in cached}) == 1
+            assert cached[0]["batchID"] != mixed[0]["batchID"]
         assert op("read", SECOND, version="v10") == b"synthetic-second-v8\n"
         second = menu()[0]
         assert second["path"] == "Demo / Example / second"
@@ -140,6 +168,14 @@ def main():
         assert menu()[0]["path"] == "Demo / Example / third"
         assert op("read", FORGOTTEN, version="v11") == b"synthetic-forget-me-v11\n"
         assert menu()[0]["path"] == "Demo / Example / forget-me"
+        assert policy("duration:0") == 0
+        assert subprocess.run(query, capture_output=True, timeout=10).returncode == 44
+        assert op("read", FORGOTTEN, version="v12") == b"synthetic-forget-me-v12\n"
+        assert subprocess.run(query, capture_output=True, timeout=10).returncode == 44
+        stop(agent)
+        agent = start()
+        assert menu()[0]["duration"] == 0
+        assert policy("duration:604800") == 0
 
         split_output = r"""
 import os
@@ -221,6 +257,46 @@ os.write(1, second[len(overlap):])
                     raise
             assert child.returncode == 143
         invoke("run", "--", "/nonexistent/op-cache-test-command", MASKED=MASKED, expected_status=127)
+
+        auth_miss = "op://Demo/Example/auth-miss"
+        diagnostic = Path.home() / f"Library/Application Support/opcache-demo-{namespace}/native-errors.jsonl"
+        assert not diagnostic.exists()
+        try:
+            read = invoke("read", auth_miss, expected_status=17, OPCACHE_DEMO_NATIVE_FAILURE="read")
+            run = invoke(
+                "run", "--", "/usr/bin/true", AUTH_MISS=auth_miss, expected_status=17, OPCACHE_DEMO_NATIVE_FAILURE="run"
+            )
+            account = invoke("read", auth_miss, OPCACHE_DEMO_NATIVE_FAILURE="account")
+            assert account.stderr == b""
+            assert read.stdout == run.stdout == b""
+            assert read.stderr == run.stderr
+            assert b"RequestDelegatedSession" in read.stderr and b"fixture-credential" in read.stderr
+
+            lines = diagnostic.read_text()
+            records = [json.loads(line) for line in lines.splitlines()]
+            assert [record["operation"] for record in records] == ["read", "run-prefetch", "account-list"]
+            assert all(record["exitStatus"] == 17 and record["durationMS"] >= 0 for record in records)
+            assert all(record["nativePID"] > 0 for record in records)
+            assert all(record["stderrPresent"] and "requestdelegatedsession" in record["indicators"] for record in records)
+            assert "fixture-credential" not in lines and "op://" not in lines and "auth-miss" not in lines
+            assert diagnostic.stat().st_mode & 0o777 == 0o600
+        finally:
+            diagnostic.unlink(missing_ok=True)
+
+        now = datetime(2026, 12, 16, 16)
+        examples = (
+            (FIRST, timedelta(minutes=30), "Past Hour"),
+            (SECOND, timedelta(hours=2), "Today"),
+            (THIRD, timedelta(days=1), "This Week"),
+            (FORGOTTEN, timedelta(days=7), "Last Week"),
+            (MASKED, timedelta(days=21), "Older"),
+        )
+        for reference, age, period in examples:
+            assert policy(f"accessed:{(now - age).timestamp()}", reference) == 0
+        sections = {item["path"].rsplit(" / ", 1)[-1]: item["period"] for item in menu(f"status:{now.timestamp()}")}
+        assert [sections[reference.rsplit("/", 1)[-1]] for reference, _, _ in examples] == [
+            period for _, _, period in examples
+        ]
     finally:
         if agent.poll() is None:
             assert policy("reset") == 0

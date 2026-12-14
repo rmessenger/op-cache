@@ -1,6 +1,11 @@
 #!/bin/bash
 set -euo pipefail
 
+if [[ -n "${OPCACHE_DEMO_NATIVE_FAILURE:-}" && "${OPCACHE_DEMO_NATIVE_FAILURE}" == "${1:-}" ]]; then
+  printf '%s\n' '[ERROR] RequestDelegatedSession: cannot setup session after Google SSO for op://Demo/Private/field (fixture-credential)' >&2
+  exit 17
+fi
+
 if [[ "${1:-}" == account && "${2:-}" == list ]]; then
   printf '%s\n' '[{"account_uuid":"fixture-account","user_uuid":"fixture-user","url":"demo.1password.com"}]'
   exit

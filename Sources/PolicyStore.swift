@@ -54,139 +54,168 @@ struct Keychain {
 }
 
 final class PolicyStore {
-    private let keychain = Keychain()
-    private let defaults = UserDefaults(suiteName: Configuration.identifier + ".settings")!
-    private(set) var policies: [String: Policy] = [:]
-    private var pendingPolicies: [String: (revision: UUID, expiresAt: Date)] = [:]
-
-    var policiesByRecency: [Policy] {
-        policies.sorted { left, right in
-            let leftAccess = left.value.lastAccessedAt ?? .distantPast
-            let rightAccess = right.value.lastAccessedAt ?? .distantPast
-            if leftAccess != rightAccess { return leftAccess > rightAccess }
-            let pathOrder = left.value.secret.displayPath.localizedStandardCompare(right.value.secret.displayPath)
-            return pathOrder == .orderedSame ? left.key < right.key : pathOrder == .orderedAscending
-        }.map(\.value)
+    private struct State: Codable {
+        var duration: Duration = .week
+        var entries: [String: CacheEntry] = [:]
     }
 
+    private struct LegacyPolicy: Decodable {
+        let secret: Secret
+        let duration: Duration
+        let storedAt: Date?
+        let lastAccessedAt: Date?
+
+        var entry: CacheEntry {
+            CacheEntry(secret: secret, storedAt: storedAt,
+                       lastAccessedAt: lastAccessedAt ?? storedAt,
+                       expiresNoLaterThan: storedAt?.addingTimeInterval(TimeInterval(duration.rawValue)))
+        }
+    }
+
+    private let keychain = Keychain()
+    private let defaults = UserDefaults(suiteName: Configuration.identifier + ".settings")!
+    private var state = State()
+    private var pending: [String: (revision: UUID, expiresAt: Date)] = [:]
+
+    var entries: [String: CacheEntry] { state.entries }
+    var duration: Duration { state.duration }
+
     init() {
-        if let data = defaults.data(forKey: "policies"),
-           let saved = try? JSONDecoder().decode([String: Policy].self, from: data) {
-            policies = saved.mapValues { savedPolicy in
-                var policy = savedPolicy
-                policy.lastAccessedAt = policy.lastAccessedAt ?? policy.storedAt
-                return policy
-            }
+        let decoder = JSONDecoder()
+        if let data = defaults.data(forKey: "cache"),
+           let saved = try? decoder.decode(State.self, from: data) {
+            state = saved
+        } else if let data = defaults.data(forKey: "policies"),
+                  let legacy = try? decoder.decode([String: LegacyPolicy].self, from: data) {
+            state.entries = legacy.mapValues(\.entry)
+            save()
+            defaults.removeObject(forKey: "policies")
         }
         purgeExpired()
     }
 
     private func save() {
-        defaults.set(try? JSONEncoder().encode(policies), forKey: "policies")
+        if let data = try? JSONEncoder().encode(state) {
+            defaults.set(data, forKey: "cache")
+        }
     }
 
-    func lookup(_ secrets: [Secret]) -> [String: Lookup] {
+    func lookup(_ secrets: [Secret], deferAccess: Bool) -> [String: Lookup] {
         let now = Date()
         var results: [String: Lookup] = [:]
-        var accessed = false
-        for secret in secrets {
+        var hits: [AccessReceipt] = []
+        for secret in secrets where Secret.supports(secret.reference) {
             let id = secret.id
             guard results[id] == nil else { continue }
-            guard let policy = policies[id] else {
-                // A fetch started before Forget Policy must not restore the removed policy.
-                let pending = pendingPolicies[id] ?? (revision: UUID(), expiresAt: now.addingTimeInterval(3600))
-                pendingPolicies[id] = pending
-                results[id] = Lookup(revision: pending.revision, value: nil)
+            guard let entry = state.entries[id] else {
+                // A request that began before an item was forgotten cannot restore that item.
+                let request = pending[id] ?? (revision: UUID(), expiresAt: now.addingTimeInterval(3600))
+                pending[id] = request
+                results[id] = Lookup(revision: request.revision, value: nil)
                 continue
             }
-            var value: Data?
-            if let storedAt = policy.storedAt, let expiration = policy.expiration, policy.duration != .never {
-                if storedAt <= now, expiration > now {
-                    value = keychain.read(id)
-                } else {
-                    expire(id)
-                }
+            let value = cachedValue(entry, id: id, now: now)
+            results[id] = Lookup(revision: entry.revision, value: value)
+            if value != nil && !deferAccess {
+                hits.append(AccessReceipt(id: id, revision: entry.revision))
             }
-            if value != nil {
-                policies[id]?.lastAccessedAt = now
-                accessed = true
-            }
-            results[id] = Lookup(revision: policy.revision, value: value)
         }
-        if accessed { save() }
+        if !hits.isEmpty { record([], hits: hits) }
         return results
     }
 
-    func remember(_ submission: Submission, duration: Duration) throws {
-        guard eligible(submission) else { return }
-        let id = submission.secret.id
-        let now = Date()
-        var policy = policies[id] ?? Policy(secret: submission.secret, duration: duration)
-        policy.lastAccessedAt = now
-        policies[id]?.lastAccessedAt = now
-        defer { save() }
-        if duration != .never {
-            try keychain.write(submission.value, id: id)
-            policy.storedAt = now
-            policy.revision = UUID()
+    private func cachedValue(_ entry: CacheEntry, id: String, now: Date) -> Data? {
+        guard let storedAt = entry.storedAt, let expiration = entry.expiration(for: duration) else { return nil }
+        guard duration != .never, storedAt <= now, expiration > now else {
+            discardCachedValue(id)
+            save()
+            return nil
         }
-        policies[id] = policy
-        pendingPolicies.removeValue(forKey: id)
+        return keychain.read(id)
     }
 
-    func change(_ id: String, to duration: Duration) throws {
-        guard var policy = policies[id], policy.duration != duration else { return }
-        let expired = policy.storedAt.map { $0.addingTimeInterval(TimeInterval(duration.rawValue)) <= Date() } ?? false
-        if duration == .never || expired {
-            try keychain.remove(id)
-            policy.storedAt = nil
+    @discardableResult
+    func record(_ submissions: [Submission], hits: [AccessReceipt]) -> Bool {
+        let now = Date()
+        let batch = UUID()
+        var changed = false
+        var saved = true
+        for hit in hits where state.entries[hit.id]?.revision == hit.revision {
+            state.entries[hit.id]?.lastAccessedAt = now
+            state.entries[hit.id]?.lastBatchID = batch
+            changed = true
         }
-        policy.duration = duration
-        policy.revision = UUID()
-        policies[id] = policy
+        for submission in submissions where Secret.supports(submission.secret.reference) {
+            let id = submission.secret.id
+            guard let revision = submission.revision,
+                  revision == (state.entries[id]?.revision ?? pending[id]?.revision) else { continue }
+            var entry = state.entries[id] ?? CacheEntry(secret: submission.secret)
+            entry.lastAccessedAt = now
+            entry.lastBatchID = batch
+            if duration != .never {
+                do {
+                    try keychain.write(submission.value, id: id)
+                    entry.storedAt = now
+                    entry.expiresNoLaterThan = nil
+                    entry.revision = UUID()
+                } catch {
+                    saved = false
+                }
+            }
+            state.entries[id] = entry
+            pending.removeValue(forKey: id)
+            changed = true
+        }
+        if changed { save() }
+        return saved
+    }
+
+    func changeDuration(to duration: Duration) {
+        guard duration != state.duration else { return }
+        purgeExpired()
+        state.duration = duration
+        purgeExpired()
         save()
     }
 
     func clear(_ id: String) throws {
-        guard var policy = policies[id] else { return }
+        guard var entry = state.entries[id] else { return }
         try keychain.remove(id)
-        policy.revision = UUID()
-        policy.storedAt = nil
-        policies[id] = policy
+        entry.revision = UUID()
+        entry.storedAt = nil
+        entry.expiresNoLaterThan = nil
+        state.entries[id] = entry
         save()
     }
 
     func forget(_ id: String) throws {
         try keychain.remove(id)
-        policies.removeValue(forKey: id)
-        pendingPolicies.removeValue(forKey: id)
+        state.entries.removeValue(forKey: id)
+        pending.removeValue(forKey: id)
         save()
     }
 
-    func eligible(_ submission: Submission) -> Bool {
-        let id = submission.secret.id
-        guard let revision = submission.revision else { return false }
-        return revision == (policies[id]?.revision ?? pendingPolicies[id]?.revision)
-    }
-
-    private func expire(_ id: String) {
+    private func discardCachedValue(_ id: String) {
+        // Prevent a cached value from becoming eligible again even if deletion must be retried.
+        state.entries[id]?.expiresNoLaterThan = .distantPast
         do {
             try keychain.remove(id)
-            policies[id]?.storedAt = nil
-            save()
+            state.entries[id]?.storedAt = nil
+            state.entries[id]?.expiresNoLaterThan = nil
         } catch {
-            // Preserve the expired timestamp so the next sweep retries deletion.
+            return
         }
     }
 
     func purgeExpired() {
         let now = Date()
-        pendingPolicies = pendingPolicies.filter { $0.value.expiresAt > now }
-        let expired = policies.filter { _, policy in
-            guard let expiration = policy.expiration, let storedAt = policy.storedAt else { return false }
-            return expiration <= now || storedAt > now
+        pending = pending.filter { $0.value.expiresAt > now }
+        let expired = state.entries.filter { _, entry in
+            guard let expiration = entry.expiration(for: duration), let storedAt = entry.storedAt else { return false }
+            return duration == .never || expiration <= now || storedAt > now
         }
-        for id in expired.keys { expire(id) }
+        for id in expired.keys { discardCachedValue(id) }
+        if !expired.isEmpty { save() }
     }
 
     #if DEMO
@@ -195,14 +224,23 @@ final class PolicyStore {
         switch action {
         case "clear": try clear(secret.id)
         case "forget": try forget(secret.id)
-        case "never": try change(secret.id, to: .never)
         case "expire":
-            policies[secret.id]?.storedAt = Date(timeIntervalSinceNow: -3_000_000)
+            state.entries[secret.id]?.storedAt = Date(timeIntervalSinceNow: -3_000_000)
             purgeExpired()
         case "reset":
-            for id in Array(policies.keys) { try forget(id) }
-            pendingPolicies.removeAll()
-        default: throw SocketFailure.unavailable
+            for id in Array(state.entries.keys) { try forget(id) }
+            pending.removeAll()
+        default:
+            if action.hasPrefix("duration:"), let value = Int(action.dropFirst("duration:".count)),
+               let duration = Duration(rawValue: value) {
+                changeDuration(to: duration)
+            } else if action.hasPrefix("accessed:"), let value = Double(action.dropFirst("accessed:".count)) {
+                state.entries[secret.id]?.lastAccessedAt = Date(timeIntervalSince1970: value)
+                state.entries[secret.id]?.lastBatchID = nil
+                save()
+            } else {
+                throw SocketFailure.unavailable
+            }
         }
     }
     #endif

@@ -13,7 +13,7 @@ if arguments.count == 3, arguments[0] == "__opcache_demo" {
     let secret = Secret(account: "fixture-account", user: "fixture-user", reference: arguments[2])
     guard let reply = CacheClient().call(.demo(operation: arguments[1], secret: secret)),
           reply.entries["ok"] != nil else { exit(1) }
-    if let policies = reply.demoPolicies, let data = try? JSONEncoder().encode(policies) {
+    if let policies = reply.demoEntries, let data = try? JSONEncoder().encode(policies) {
         FileHandle.standardOutput.write(data)
     }
     exit(0)

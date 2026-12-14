@@ -140,18 +140,31 @@ enum CLI {
     }
 
     private static func capture(_ path: String, _ arguments: [String], environment: [String: String],
-                                quiet: Bool = false) throws -> Result {
+                                operation: NativeOperation) throws -> Result {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = arguments
         process.environment = environment
         let pipe = Pipe()
         process.standardOutput = pipe
-        if quiet { process.standardError = FileHandle.nullDevice }
+        let stderr = Pipe()
+        process.standardError = stderr
+        let started = DispatchTime.now()
         try process.run()
+        let diagnostics = NativeStderr()
+        let drain = DispatchGroup()
+        DispatchQueue.global().async(group: drain) {
+            diagnostics.drain(stderr.fileHandleForReading, forwarding: operation != .accountList)
+        }
         let output = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
+        drain.wait()
         let status = process.terminationReason == .uncaughtSignal ? 128 + process.terminationStatus : process.terminationStatus
+        if status != 0 {
+            let durationMS = (DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1_000_000
+            NativeDiagnostics.record(operation, pid: process.processIdentifier, status: status,
+                                     durationMS: durationMS, stderr: diagnostics.tail)
+        }
         return Result(output: output, status: status)
     }
 
@@ -205,14 +218,14 @@ enum CLI {
         }
         guard !references.isEmpty,
               let accounts = try? capture(native, ["account", "list", "--format", "json"],
-                                          environment: environment, quiet: true),
+                                          environment: environment, operation: .accountList),
               accounts.status == 0,
               let configs = try? JSONDecoder().decode([Account].self, from: accounts.output) else { passthrough() }
         let candidates = invocation.account.map { selector in configs.filter { $0.matches(selector) } } ?? configs
         guard candidates.count == 1, let account = candidates.first else { passthrough() }
         let secrets = references.map(account.secret)
         let client = CacheClient()
-        guard let entries = client.call(.lookup(secrets))?.entries else { passthrough() }
+        guard let entries = client.call(.lookup(secrets, deferAccess: true))?.entries else { passthrough() }
         var values = entries.compactMapValues(\.value)
         var missingIDs = Set<String>()
         let missing = secrets.filter { values[$0.id] == nil && missingIDs.insert($0.id).inserted }
@@ -224,7 +237,7 @@ enum CLI {
                 switch invocation.operation {
                 case .read:
                     let result = try capture(native, ["read", "--account", account.user_uuid, "--no-newline", missing[0].reference],
-                                             environment: environment)
+                                             environment: environment, operation: .read)
                     guard result.status == 0 else { exit(result.status) }
                     fresh = [missing[0].id: result.output]
                 case .run:
@@ -233,7 +246,7 @@ enum CLI {
                     for (name, secret) in zip(names, missing) { fetchEnvironment[name] = secret.reference }
                     let result = try capture(native, ["run", "--account", account.user_uuid, "--no-masking", "--",
                                                       executable.path, "__opcache_export"] + names,
-                                             environment: fetchEnvironment)
+                                             environment: fetchEnvironment, operation: .runPrefetch)
                     guard result.status == 0 else { exit(result.status) }
                     guard let decoded = try? JSONDecoder().decode([String: Data].self, from: result.output),
                           decoded.count == names.count else { passthrough() }
@@ -254,12 +267,14 @@ enum CLI {
                 assignments[name] = string
             }
         }
-        if !fresh.isEmpty {
-            let submissions = missing.compactMap { secret in
-                fresh[secret.id].map { Submission(secret: secret, revision: entries[secret.id]?.revision, value: $0) }
-            }
-            _ = client.call(.store(submissions))
+        let submissions = missing.compactMap { secret in
+            fresh[secret.id].map { Submission(secret: secret, revision: entries[secret.id]?.revision, value: $0) }
         }
+        let hits = entries.compactMap { id, entry -> AccessReceipt? in
+            guard entry.value != nil, let revision = entry.revision else { return nil }
+            return AccessReceipt(id: id, revision: revision)
+        }
+        _ = client.call(.store(submissions, hits: hits))
         switch invocation.operation {
         case .read(_, let newline):
             guard let secret = secrets.first, let value = values[secret.id] else { passthrough() }

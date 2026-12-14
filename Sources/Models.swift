@@ -37,16 +37,22 @@ struct Secret: Hashable, Codable {
     }
 }
 
-struct Policy: Codable {
+struct CacheEntry: Codable {
     let secret: Secret
-    var duration: Duration
     var revision = UUID()
     var storedAt: Date?
     var lastAccessedAt: Date?
+    var lastBatchID: UUID?
+    var expiresNoLaterThan: Date?
 
-    var expiration: Date? {
-        storedAt?.addingTimeInterval(TimeInterval(duration.rawValue))
+    func expiration(for duration: Duration) -> Date? {
+        storedAt.map { min($0.addingTimeInterval(TimeInterval(duration.rawValue)), expiresNoLaterThan ?? .distantFuture) }
     }
+}
+
+struct AccessReceipt: Codable {
+    let id: String
+    let revision: UUID
 }
 
 struct Lookup: Codable {
@@ -61,8 +67,8 @@ struct Submission: Codable {
 }
 
 enum Request: Codable {
-    case lookup([Secret])
-    case store([Submission])
+    case lookup([Secret], deferAccess: Bool? = nil)
+    case store([Submission], hits: [AccessReceipt]? = nil)
     #if DEMO
     case demo(operation: String, secret: Secret)
     #endif
@@ -71,15 +77,17 @@ enum Request: Codable {
 struct Reply: Codable {
     var entries: [String: Lookup] = [:]
     #if DEMO
-    var demoPolicies: [DemoPolicy]?
+    var demoEntries: [DemoEntry]?
     #endif
 }
 
 #if DEMO
-struct DemoPolicy: Codable {
+struct DemoEntry: Codable {
     let path: String
     let duration: Duration
     let lastAccessedAt: Date?
+    let batchID: UUID?
+    let period: String
 }
 #endif
 
