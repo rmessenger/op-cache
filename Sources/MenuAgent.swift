@@ -82,9 +82,22 @@ final class MenuAgent: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if group.entries.count == 1, let entry = group.entries.first {
             return secretItem(entry, now: now)
         }
+        let cache = group.cacheStatus(for: store.duration, at: now)
         let root = NSMenuItem(title: group.title, action: nil, keyEquivalent: "")
+        root.image = MenuCacheIcon.image(cache.lifetime)
         let submenu = NSMenu()
         submenu.addItem(NSMenuItem(title: accessSummary(group.date), action: nil, keyEquivalent: ""))
+        if let expiration = cache.next?.expiration {
+            let date = expiration.formatted(date: .abbreviated, time: .shortened)
+            let details = cache.lifetime == nil
+                ? "\(cache.cachedCount) of \(cache.itemCount) cached. Next expires \(date)"
+                : "Group expires \(date)"
+            submenu.addItem(NSMenuItem(title: details, action: nil, keyEquivalent: ""))
+        } else {
+            submenu.addItem(NSMenuItem(title: "No cached values", action: nil, keyEquivalent: ""))
+        }
+        submenu.addItem(.separator())
+        submenu.addItem(clearItem("Clear group cache", ids: group.entries.map(\.secret.id)))
         submenu.addItem(.separator())
         for entry in group.entries { submenu.addItem(secretItem(entry, now: now)) }
         root.submenu = submenu
@@ -92,17 +105,15 @@ final class MenuAgent: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func secretItem(_ entry: CacheEntry, now: Date) -> NSMenuItem {
+        let lifetime = entry.lifetime(for: store.duration, at: now)
         let root = NSMenuItem(title: entry.secret.displayPath, action: nil, keyEquivalent: "")
+        root.image = MenuCacheIcon.image(lifetime)
         let submenu = NSMenu()
         submenu.addItem(NSMenuItem(title: accessSummary(entry.lastAccessedAt), action: nil, keyEquivalent: ""))
-        let expiration = entry.expiration(for: store.duration).flatMap { $0 > now ? $0 : nil }
-        let status = expiration.map { "Expires \($0.formatted(date: .abbreviated, time: .shortened))" }
+        let status = lifetime.map(\.expiration).map { "Expires \($0.formatted(date: .abbreviated, time: .shortened))" }
         submenu.addItem(NSMenuItem(title: status ?? "No cached value", action: nil, keyEquivalent: ""))
         submenu.addItem(.separator())
-        let clear = NSMenuItem(title: "Clear cached value", action: #selector(clearCache(_:)), keyEquivalent: "")
-        clear.target = self
-        clear.representedObject = entry.secret.id
-        submenu.addItem(clear)
+        submenu.addItem(clearItem("Clear cached value", ids: [entry.secret.id]))
         let forget = NSMenuItem(title: "Forget item", action: #selector(forgetItem(_:)), keyEquivalent: "")
         forget.target = self
         forget.representedObject = entry.secret.id
@@ -116,14 +127,16 @@ final class MenuAgent: NSObject, NSApplicationDelegate, NSMenuDelegate {
         store.changeDuration(to: duration)
     }
 
+    private func clearItem(_ title: String, ids: [String]) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: #selector(clearCache(_:)), keyEquivalent: "")
+        item.target = self
+        item.representedObject = ids
+        return item
+    }
+
     @objc private func clearCache(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String else { return }
-        do {
-            try store.clear(id)
-            keychainMessage = nil
-        } catch {
-            keychainMessage = "Couldn’t clear the cached value"
-        }
+        guard let ids = sender.representedObject as? [String] else { return }
+        keychainMessage = store.clear(ids) ? nil : "Couldn’t clear all selected cached values"
     }
 
     @objc private func forgetItem(_ sender: NSMenuItem) {
@@ -157,9 +170,16 @@ final class MenuAgent: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let now = Double(operation.dropFirst("status:".count)).map(Date.init(timeIntervalSince1970:)) ?? Date()
                 let entries = AccessGroup.ordered(store.entries).flatMap { group in
                     let period = AccessPeriod(date: group.date, now: now, calendar: .current)
+                    let cache = group.cacheStatus(for: store.duration, at: now)
+                    func indicator(_ lifetime: CacheLifetime?) -> String {
+                        guard let lifetime else { return "unavailable" }
+                        return lifetime.isLow ? "low" : "active"
+                    }
                     return group.entries.map {
                         DemoEntry(path: $0.secret.displayPath, duration: store.duration, lastAccessedAt: $0.lastAccessedAt,
-                                  batchID: $0.lastBatchID, period: period.rawValue)
+                                  batchID: $0.lastBatchID, period: period.rawValue,
+                                  cacheStatus: indicator($0.lifetime(for: store.duration, at: now)),
+                                  groupCacheStatus: indicator(cache.lifetime), nextGroupExpiration: cache.next?.expiration)
                     }
                 }
                 return Reply(entries: ok, demoEntries: entries)

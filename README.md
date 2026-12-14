@@ -1,6 +1,6 @@
 # OP Cache
 
-OP Cache is a macOS menu bar app and a drop-in launcher for the 1Password CLI. The menu sets one cache duration for all eligible secrets, with a one-week default and a Never cache option. The access history lists recently used items by time, grouping keys resolved by the same command. An item's submenu shows its last access and expiration and lets you clear the cached value or forget the item and its history.
+OP Cache is a macOS menu bar app and a drop-in launcher for the 1Password CLI. The menu sets one cache duration for all eligible secrets, with a one-week default and a Never cache option. The access history lists recently used items by time, grouping keys resolved by the same command. Lifetime rings show the time left and turn red in the final quarter. A group expires when its earliest member expires. Open a group to see its expiration and clear all of its cached values, or open an individual item to inspect or clear its own cache. You can also forget individual items and their history.
 
 ## Compatibility
 

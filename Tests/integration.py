@@ -100,7 +100,8 @@ def main():
     agent = start()
     try:
         assert menu() == [{
-            "path": "Demo / Legacy / previous", "duration": 604800, "lastAccessedAt": 1, "period": "Older"
+            "path": "Demo / Legacy / previous", "duration": 604800, "lastAccessedAt": 1, "period": "Older",
+            "cacheStatus": "unavailable", "groupCacheStatus": "unavailable"
         }]
         assert op("read", FIRST, "-n") == b"synthetic-first-v1"
         assert op("read", FIRST, "--account", ACCOUNT, version="v2") == b"synthetic-first-v1\n"
@@ -142,10 +143,33 @@ def main():
             cached = menu()[:3]
             assert len({item["batchID"] for item in cached}) == 1
             assert cached[0]["batchID"] != mixed[0]["batchID"]
-        assert op("read", SECOND, version="v10") == b"synthetic-second-v8\n"
+            assert {item["groupCacheStatus"] for item in cached} == {"active"}
+            assert len({item["nextGroupExpiration"] for item in cached}) == 1
+
+            assert policy("cached-at", FIRST) == 0
+            low = menu()[:3]
+            assert {item["groupCacheStatus"] for item in low} == {"low"}
+            assert [item["path"] for item in low if item["cacheStatus"] == "low"] == ["Demo / Example / first"]
+            assert low[0]["nextGroupExpiration"] < cached[0]["nextGroupExpiration"]
+
+            assert policy("clear", SECOND) == 0
+            partial = menu()[:3]
+            assert {item["groupCacheStatus"] for item in partial} == {"unavailable"}
+            assert partial[0]["nextGroupExpiration"] == low[0]["nextGroupExpiration"]
+
+            assert policy("clear-group", THIRD) == 0
+            cleared = menu()[:3]
+            assert {item["batchID"] for item in cleared} == {cached[0]["batchID"]}
+            assert {item["lastAccessedAt"] for item in cleared} == {cached[0]["lastAccessedAt"]}
+            assert {item["cacheStatus"] for item in cleared} == {"unavailable"}
+            assert all("nextGroupExpiration" not in item for item in cleared)
+            assert op(*arguments, INHERITED=SECOND, version="v19", expected_status=12) == (
+                b"synthetic-first-v19\nsynthetic-third-v19\nlocal\ntwo words\nsynthetic-second-v19\n"
+            )
+        assert op("read", SECOND, version="v10") == b"synthetic-second-v19\n"
         second = menu()[0]
         assert second["path"] == "Demo / Example / second"
-        assert op("read", THIRD, version="v10") == b"synthetic-third-v8\n"
+        assert op("read", THIRD, version="v10") == b"synthetic-third-v19\n"
         assert [item["path"] for item in menu()[:2]] == ["Demo / Example / third", second["path"]]
         assert menu()[0]["lastAccessedAt"] > second["lastAccessedAt"]
 

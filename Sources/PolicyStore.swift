@@ -178,14 +178,24 @@ final class PolicyStore {
         save()
     }
 
-    func clear(_ id: String) throws {
-        guard var entry = state.entries[id] else { return }
-        try keychain.remove(id)
-        entry.revision = UUID()
-        entry.storedAt = nil
-        entry.expiresNoLaterThan = nil
-        state.entries[id] = entry
-        save()
+    func clear(_ ids: [String]) -> Bool {
+        var cleared = true
+        var changed = false
+        for id in ids {
+            guard var entry = state.entries[id] else { continue }
+            do {
+                try keychain.remove(id)
+                entry.revision = UUID()
+                entry.storedAt = nil
+                entry.expiresNoLaterThan = nil
+                state.entries[id] = entry
+                changed = true
+            } catch {
+                cleared = false
+            }
+        }
+        if changed { save() }
+        return cleared
     }
 
     func forget(_ id: String) throws {
@@ -222,7 +232,15 @@ final class PolicyStore {
     func demo(_ action: String, secret: Secret) throws {
         guard !Configuration.testSuffix.isEmpty else { throw SocketFailure.unavailable }
         switch action {
-        case "clear": try clear(secret.id)
+        case "clear":
+            guard clear([secret.id]) else { throw SocketFailure.unavailable }
+        case "clear-group":
+            guard let group = AccessGroup.ordered(entries).first(where: { $0.entries.contains { $0.secret.id == secret.id } }),
+                  clear(group.entries.map(\.secret.id)) else { throw SocketFailure.unavailable }
+        case "cached-at":
+            let lowLifetimeDate = Date(timeIntervalSinceNow: -TimeInterval(duration.rawValue) * 0.8)
+            state.entries[secret.id]?.storedAt = lowLifetimeDate
+            save()
         case "forget": try forget(secret.id)
         case "expire":
             state.entries[secret.id]?.storedAt = Date(timeIntervalSinceNow: -3_000_000)

@@ -48,6 +48,20 @@ struct CacheEntry: Codable {
     func expiration(for duration: Duration) -> Date? {
         storedAt.map { min($0.addingTimeInterval(TimeInterval(duration.rawValue)), expiresNoLaterThan ?? .distantFuture) }
     }
+
+    func lifetime(for duration: Duration, at now: Date) -> CacheLifetime? {
+        guard duration != .never, let storedAt, storedAt <= now,
+              let expiration = expiration(for: duration), expiration > now else { return nil }
+        let remaining = expiration.timeIntervalSince(now) / expiration.timeIntervalSince(storedAt)
+        return CacheLifetime(expiration: expiration, remaining: remaining)
+    }
+}
+
+struct CacheLifetime {
+    let expiration: Date
+    let remaining: Double
+
+    var isLow: Bool { remaining <= 0.25 }
 }
 
 struct AccessReceipt: Codable {
@@ -88,6 +102,9 @@ struct DemoEntry: Codable {
     let lastAccessedAt: Date?
     let batchID: UUID?
     let period: String
+    let cacheStatus: String
+    let groupCacheStatus: String
+    let nextGroupExpiration: Date?
 }
 #endif
 

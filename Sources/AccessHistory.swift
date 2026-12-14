@@ -20,10 +20,24 @@ enum AccessPeriod: String, CaseIterable {
     }
 }
 
+struct GroupCacheStatus {
+    let next: CacheLifetime?
+    let cachedCount: Int
+    let itemCount: Int
+
+    var lifetime: CacheLifetime? { cachedCount == itemCount ? next : nil }
+}
+
 struct AccessGroup {
     let entries: [CacheEntry]
 
     var date: Date? { entries.first?.lastAccessedAt }
+
+    func cacheStatus(for duration: Duration, at now: Date) -> GroupCacheStatus {
+        let lifetimes = entries.compactMap { $0.lifetime(for: duration, at: now) }
+        let next = lifetimes.min { $0.expiration < $1.expiration }
+        return GroupCacheStatus(next: next, cachedCount: lifetimes.count, itemCount: entries.count)
+    }
 
     var title: String {
         let parents = entries.map { $0.secret.displayPath.components(separatedBy: " / ").dropLast() }
